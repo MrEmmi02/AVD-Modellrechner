@@ -5,12 +5,12 @@ import streamlit as st
 
 st.set_page_config(page_title="AVD-Steuermodell", layout="wide")
 st.title("Altersvorsorgedepot vs. ETF-Depot")
-st.caption("Illustratives Steuermodell | Tarif nach Regierungsentwurf ESt-Reform 2027")
+st.caption("Illustratives Steuermodell | Tarif nach Regierungsentwurf ESt-Reform 2027 | inklusive Solidaritätszuschlag, ohne Kirchensteuer")
 
 def euro(v):
     return f"{v:,.2f} €".replace(",", "_").replace(".", ",").replace("_", ".")
 
-def est(zve):
+def est_pur(zve):
     x = math.floor(max(0, zve))
     if x <= 12564: t = 0
     elif x <= 17799:
@@ -23,6 +23,38 @@ def est(zve):
     elif x <= 279999: t = .45*x - 18741.70
     else: t = .47*x - 24341.68
     return max(0, math.floor(t))
+
+def soli_auf_est(einkommensteuer):
+    # Einzelveranlagung, Freigrenze und Milderungszone nach SolzG.
+    e=max(0.0,einkommensteuer)
+    if e<=20350: return 0.0
+    return min(0.055*e,0.119*(e-20350))
+
+def est(zve):
+    e=est_pur(zve)
+    return e+soli_auf_est(e)
+
+# Die Kapitalertragsteuer wird nur innerhalb einer Vergleichsalternative optimiert.
+guenstiger_an=True
+kapital_zve=0.0
+
+def kapitalsteuer_basis(basis, zve=None):
+    b=max(0.0,basis)
+    abgeltung=b*0.25*1.055
+    if not guenstiger_an or b==0: return abgeltung
+    grund=kapital_zve if zve is None else zve
+    tarif=max(0.0,est(grund+b)-est(grund))
+    return min(abgeltung,tarif)
+
+def steuer_aufteilung(basis, zve):
+    """Zerlegt die berechnete Kapitalertragsteuer in ESt/Soli oder KESt/Soli."""
+    b=max(0.0,basis)
+    flat=b*.25*1.055
+    pure=max(0.0,est_pur(zve+b)-est_pur(zve))
+    sol=max(0.0,soli_auf_est(est_pur(zve+b))-soli_auf_est(est_pur(zve)))
+    if guenstiger_an and pure+sol < flat-1e-8:
+        return (pure,sol,0.0,0.0)
+    return (0.0,0.0,b*.25,b*.25*.055)
 
 def avd_bmg(gefoerdert, ungefoerdert, ungefoerderte_einlagen):
     """§ 22 Nr. 5 Satz 1 und Satz 2 Buchst. c EStG, Modell: 50 % des
@@ -38,7 +70,7 @@ def avd_steuer(gefoerdert, ungefoerdert, ungefoerderte_einlagen, jahre, zve):
     return (est(zve + bmg / jahre) - est(zve)) * jahre
 
 def grenz(zve):
-    return (est(zve+100)-est(zve))/100
+    return (est_pur(zve+100)-est_pur(zve))/100
 
 def geld(label, standard, key):
     text = st.text_input(label, euro(standard).removesuffix(" €"), key=key).strip().replace("€", "").replace(" ", "")
@@ -51,11 +83,20 @@ def geld(label, standard, key):
         st.error(f"Ungültiger Betrag für {label}. Beispiel: 60.000,00")
         st.stop()
 
-def etf_steuerrechnung(gewinn, freistellungsfaktor, freibetrag):
+def steuer_aufteilung_delta(neu_basis, alte_basis, zve):
+    a=steuer_aufteilung(neu_basis,zve)
+    b=steuer_aufteilung(alte_basis,zve)
+    return tuple(x-y for x,y in zip(a,b))
+
+def etf_steuerrechnung(gewinn, freistellungsfaktor, freibetrag, vorher_basis=0.0):
     steuerpflichtig = max(0.0, gewinn) * freistellungsfaktor
     verbleibend = max(0.0, steuerpflichtig - freibetrag)
-    return verbleibend * 0.25 * 1.055, min(freibetrag, steuerpflichtig)
+    return kapitalsteuer_basis(vorher_basis+verbleibend)-kapitalsteuer_basis(vorher_basis), min(freibetrag, steuerpflichtig)
 
+
+def kapitalsteuer(ertrag, frei, faktor=1.0):
+    basis=max(0.0,ertrag*faktor)
+    return kapitalsteuer_basis(max(0.0,basis-max(0.0,frei)))
 
 def annuity(capital, n, r):
     if capital <= 0 or n <= 0: return 0.0
@@ -145,6 +186,7 @@ with st.sidebar:
     zve_rente = geld("Jährliches zVE im Ruhestand ohne AVD (€)", 30000, "zve_rente")
     st.caption("zVE ist nicht das Bruttogehalt. Beide Werte bleiben im Modell konstant.")
     st.header("Besteuerung privates ETF-Depot")
+    guenstiger_an = st.toggle("Günstigerprüfung nach § 32d Abs. 6 EStG berücksichtigen",value=True,help="Vergleicht jährlich die Abgeltungsteuer inklusive Soli mit der zusätzlichen tariflichen Einkommensteuer inklusive Soli. Kirchensteuer wird nicht modelliert.")
     teilfreistellung_prozent = st.select_slider(
         "Teilfreistellung für das private ETF-Depot",
         options=[0, 15, 30], value=30,
@@ -183,6 +225,7 @@ if beitrag > 570:
 
 freistellungsfaktor = 1 - teilfreistellung_prozent / 100
 jahre, auszahljahre = rente-start, ende-rente
+kapital_zve = zve_anspar
 r = (1+rendite/100)**(1/12)-1
 av=etf=zulagen=extra_steuer=0.0
 av_gefoerdert=av_ungefoerdert=av_ungefoerderte_einlagen=0.0
@@ -196,6 +239,7 @@ steuer_abgeflossen = 0.0
 kostenbasis_etf = 0.0
 steuer_vap_aktuell = 0.0
 steuer_verkauf = 0.0
+etf_teile = [0.0]*4
 vap_jahresdaten = []
 # Steuerliche ETF-Tranche:
 # [Anteile, Anschaffungskosten, bereits angesetzte VAP, noch nicht zugeflossene VAP,
@@ -207,6 +251,9 @@ for j in range(jahre):
     vap_zufluss = realize_pending_vap(etf_lots)
     steuer_vap_aktuell, verbrauch = etf_steuerrechnung(vap_zufluss,freistellungsfaktor,verfuegbar)
     steuer_vap_gesamt += steuer_vap_aktuell
+    basis_vap=max(0.0,vap_zufluss*freistellungsfaktor-verfuegbar)
+    basis_jahr=basis_vap
+    etf_teile=[a+b for a,b in zip(etf_teile,steuer_aufteilung(basis_vap,zve_anspar))]
     rest_freibetrag = max(0.0,verfuegbar-verbrauch)
     steuer_durch_verkauf = 0.0
     if finanzierung == "ETF-Anteile verkaufen" and steuer_vap_aktuell > 0 and etf > 0:
@@ -216,17 +263,22 @@ for j in range(jahre):
         for _ in range(50):
             preview = [lot.copy() for lot in etf_lots]
             gewinn = fifo_sale(preview,etf_preis,brutto)
-            steuer_durch_verkauf, _ = etf_steuerrechnung(gewinn,freistellungsfaktor,rest_freibetrag)
+            steuer_durch_verkauf, _ = etf_steuerrechnung(gewinn,freistellungsfaktor,rest_freibetrag,basis_jahr)
             neu = min(etf,steuer_vap_aktuell+steuer_durch_verkauf)
             if abs(neu-brutto)<0.000001:
                 brutto = neu
                 break
             brutto = neu
         gewinn = fifo_sale(etf_lots,etf_preis,brutto)
-        steuer_durch_verkauf,verbrauch_verkauf = etf_steuerrechnung(gewinn,freistellungsfaktor,rest_freibetrag)
+        steuer_durch_verkauf,verbrauch_verkauf = etf_steuerrechnung(gewinn,freistellungsfaktor,rest_freibetrag,basis_jahr)
         rest_freibetrag = max(0.0,rest_freibetrag-verbrauch_verkauf)
         etf = max(0.0,etf-brutto)
         verkaufssteuer_finanzierung += steuer_durch_verkauf
+        basis_verkauf=max(0.0,gewinn*freistellungsfaktor-rest_freibetrag-verbrauch_verkauf)
+        # rest_freibetrag wurde bereits vermindert: ursprünglichen Rest rekonstruieren.
+        basis_verkauf=max(0.0,gewinn*freistellungsfaktor-(rest_freibetrag+verbrauch_verkauf))
+        etf_teile=[a+b for a,b in zip(etf_teile,steuer_aufteilung_delta(basis_jahr+basis_verkauf,basis_jahr,zve_anspar))]
+        basis_jahr += basis_verkauf
         steuer_abgeflossen += steuer_vap_aktuell+steuer_durch_verkauf
     # Nur die nach dem Jahresanfangsverkauf noch gehaltenen Anteile zählen.
     for lot in etf_lots:
@@ -277,7 +329,8 @@ for j in range(jahre):
     vap_bereits_angesetzt = sum(lot[2] for lot in etf_lots)
     # Fiktive vollständige Veräußerung zum Jahresende vor Zufluss der VAP dieses Jahres.
     gewinn_etf=max(0.0,etf-kostenbasis_etf-vap_bereits_angesetzt)
-    steuer_verkauf,_=etf_steuerrechnung(gewinn_etf,freistellungsfaktor,rest_freibetrag)
+    steuer_verkauf,_=etf_steuerrechnung(gewinn_etf,freistellungsfaktor,rest_freibetrag,basis_jahr)
+    etf_verkauf_teile=steuer_aufteilung_delta(basis_jahr+max(0.0,gewinn_etf*freistellungsfaktor-rest_freibetrag),basis_jahr,zve_anspar)
     etf_netto=etf-(steuer_vap_gesamt if finanzierung == "Externe Liquidität" else 0)-steuer_verkauf
     verlauf.append({"Alter":start+j+1,"AVD brutto":av,"ETF brutto":etf,"ETF netto":etf_netto,
                     "AVD gefördert":av_gefoerdert,"AVD ungefördert":av_ungefoerdert,
@@ -319,16 +372,37 @@ def zusatznetto(kapital, jahre_auszahlung):
 
 konten = {"A":0.0,"B":0.0,"C":0.0,"D_gefoerdert":0.0,"D_ungefoerdert":0.0}
 einlagen = {"A":0.0,"B":0.0,"C":0.0,"D_gefoerdert":0.0,"D_ungefoerdert":0.0}
+c_vap_alt = 0.0
+c_vap_pending = 0.0
+c_vap_teile = [0.0]*4
+b_teile = [0.0]*4
 d_zulagen = 0.0
 d_nachsteuer = 0.0
 d_steuerbonus_naechstes_jahr = 0.0
 verlauf_szenarien = []
 for j, v in enumerate(verlauf):
     # Rendite auf das am Jahresanfang vorhandene Kapital.
+    b_vorher = konten["B"]
+    c_vorher = konten["C"]
     konten["B"] *= 1 + tageszins
     konten["C"] *= 1 + rendite / 100
     konten["D_gefoerdert"] *= 1 + rendite / 100
     konten["D_ungefoerdert"] *= 1 + rendite / 100
+    # Nur die B-Alternative nutzt ihren Pauschbetrag; nicht mit ETF-Vergleich vermischen.
+    b_basis=max(0.0,b_vorher*tageszins-verfuegbar)
+    b_teile=[a+b for a,b in zip(b_teile,steuer_aufteilung(b_basis,zve_anspar))]
+    konten["B"] -= kapitalsteuer(b_vorher*tageszins,verfuegbar)
+    # VAP des Zusatz-ETF: vereinfachte Jahresbetrachtung; Zufluss im Folgejahr.
+    c_vap_alt += c_vap_pending
+    c_basis=max(0.0,c_vap_pending*freistellungsfaktor-verfuegbar)
+    c_vap_teile=[a+b for a,b in zip(c_vap_teile,steuer_aufteilung(c_basis,zve_anspar))]
+    c_vap_tax = kapitalsteuer(c_vap_pending,verfuegbar,freistellungsfaktor)
+    if c_vap_tax and konten["C"]:
+        anteil=min(1.0,c_vap_tax/konten["C"])
+        einlagen["C"] *= 1-anteil
+        c_vap_alt *= 1-anteil
+        konten["C"] *= 1-anteil
+    c_vap_pending = (min(max(0.0,c_vorher*rendite/100),c_vorher*basiszins*.7) if vap_an else 0.0)
     if j > 0:
         erstattung = verlauf[j-1]["Zusätzlicher Steuerbonus"]
         for k in ("A", "B", "C"):
@@ -351,15 +425,12 @@ for j, v in enumerate(verlauf):
         einlagen["D_gefoerdert"] += gef
         einlagen["D_ungefoerdert"] += unge
         d_zulagen += zusatz_zulage
-    # Modellsteuer B: jährliche Zinsen, ohne zusätzliche Nutzung des schon anderweitig
-    # verwendeten Sparer-Pauschbetrags (konservative Annahme).
-    if j > 0:
-        zins = max(0.0, (konten["B"] - einlagen["B"]) - (0 if j == 1 else b_bisheriger_ertrag))
-        konten["B"] -= zins * .25 * 1.055
-    b_bisheriger_ertrag = max(0.0, konten["B"] - einlagen["B"])
-    # C: vereinfachte Veräußerungsbesteuerung, keine zweite Pauschbetragsnutzung.
-    c_gewinn = max(0.0, konten["C"] - einlagen["C"])
-    c_steuer = c_gewinn * freistellungsfaktor * .25 * 1.055
+    # B: Zinssteuer ist bereits jährlich vom Tagesgeldkonto abgegangen.
+    # C: Fiktive Schlussveräusserung nach Abzug bereits angesetzter VAP.
+    c_gewinn = max(0.0,konten["C"]-einlagen["C"]-c_vap_alt)
+    c_vap_basis=max(0.0,c_vap_pending*freistellungsfaktor-verfuegbar)
+    c_sale_basis=max(0.0,c_gewinn*freistellungsfaktor-max(0.0,verfuegbar-c_vap_pending*freistellungsfaktor))
+    c_steuer=kapitalsteuer_basis(c_vap_basis+c_sale_basis)-kapitalsteuer_basis(c_vap_basis)
     # D: geförderte zusätzliche Auszahlung voll tarifpflichtig; ungeförderte
     # Einlagen steuerfrei, positiver Gewinn bei 12/62-Annahme hälftig tarifpflichtig.
     # Gemeinsame progressive Besteuerung der zusätzlichen AVD-Auszahlungen
@@ -387,6 +458,27 @@ b.metric("Grenzsteuersatz Ruhestand",f"{grenz(zve_rente)*100:.1f} %")
 c.metric("Zulagen insgesamt",euro(zulagen))
 d.metric("Zusätzliche Steuerersparnis (nicht reinvestiert)",euro(extra_steuer))
 
+# Aufteilung der Steuerarten in der Vergleichstabelle. Keine erneuten Steuerabzüge.
+if szenario_key=="D":
+    bmg_vergleich=avd_bmg(av_gefoerdert+konten["D_gefoerdert"],
+        av_ungefoerdert+konten["D_ungefoerdert"],av_ungefoerderte_einlagen+einlagen["D_ungefoerdert"])
+else:
+    bmg_vergleich=avd_bmg(av_gefoerdert,av_ungefoerdert,av_ungefoerderte_einlagen)
+steuer_ohne=est_pur(zve_rente)
+steuer_mit=est_pur(zve_rente+bmg_vergleich/auszahljahre)
+avd_est_anteil=max(0.0,steuer_mit-steuer_ohne)*auszahljahre
+avd_soli_anteil=max(0.0,soli_auf_est(steuer_mit)-soli_auf_est(steuer_ohne))*auszahljahre
+if szenario_key=="B":
+    zusaetzliche_teile=b_teile
+elif szenario_key=="C":
+    c_schluss=steuer_aufteilung_delta(c_vap_basis+c_sale_basis,c_vap_basis,zve_anspar)
+    zusaetzliche_teile=[a+b for a,b in zip(c_vap_teile,c_schluss)]
+else:
+    zusaetzliche_teile=[0.0]*4
+avd_teile=[avd_est_anteil+zusaetzliche_teile[0],avd_soli_anteil+zusaetzliche_teile[1],
+           zusaetzliche_teile[2],zusaetzliche_teile[3]]
+etf_teile_gesamt=[a+b for a,b in zip(etf_teile,etf_verkauf_teile)]
+
 st.subheader("Vergleich am Ende der Ansparphase")
 st.caption("Auf einen Blick: Wie viel wurde eingezahlt, wie hoch ist das Depotvermögen und was bleibt rechnerisch nach Steuern? Die Steuerwerte sind Schätzungen für einen Vergleich zum Rentenbeginn.")
 st.caption(f"AVD-Gesamtergebnis einschließlich Steuererstattungen: {wiederanlage}")
@@ -402,27 +494,25 @@ vergleich = [
     ("AVD ungeförderte Eigenbeiträge (steuerliche Basis)",av_ungefoerderte_einlagen,0),
     ("AVD ungeförderter Ertrag",max(0,av_ungefoerdert-av_ungefoerderte_einlagen),0),
     ("Betrag für die Steuerberechnung (vereinfacht)",avd_bmg(av_gefoerdert,av_ungefoerdert,av_ungefoerderte_einlagen),etf_bmg),
-    ("Bereits steuerlich berücksichtigte ETF-Erträge (Vorabpauschalen)",0,vap_bereits_angesetzt),
-    ("Insgesamt berechnete Steuer auf Vorabpauschalen",0,steuer_vap_gesamt),
+    ("Bereits steuerlich berücksichtigte ETF-Erträge (Vorabpauschalen)",c_vap_alt if szenario_key=="C" else 0,vap_bereits_angesetzt),
+    ("Insgesamt berechnete Steuer auf Vorabpauschalen",sum(c_vap_teile) if szenario_key=="C" else 0,steuer_vap_gesamt),
     *([("Vorabpauschalensteuer aus externer Liquidität bezahlt",0,steuer_vap_gesamt)]
       if finanzierung == "Externe Liquidität" else []),
-    ("Steuer aus Verkäufen zur Steuerfinanzierung",0,verkaufssteuer_finanzierung),
-    ("Steuer bei Veräußerung",0,steuer_verkauf),
-    ("Steuerbelastung gesamt",av_steuer,etf_steuer),
+    ("Einkommensteuer (tariflich, inkl. Günstigerprüfung)",avd_teile[0],etf_teile_gesamt[0]),
+    ("Solidaritätszuschlag auf Einkommensteuer",avd_teile[1],etf_teile_gesamt[1]),
+    ("Kapitalertragsteuer (25 %, soweit angewendet)",avd_teile[2],etf_teile_gesamt[2]),
+    ("Solidaritätszuschlag auf Kapitalertragsteuer",avd_teile[3],etf_teile_gesamt[3]),
+    ("Steuerbelastung gesamt",sum(avd_teile),sum(etf_teile_gesamt)),
     ("AVD-Nettovermögen ohne Steuererstattungsanlage",av_netto,etf_netto),
     ("Wiederanlage der Steuererstattung (netto)",zusatz_netto,0),
     ("Nettovermögen nach Steuern inklusive Wiederanlage",av_netto_gesamt,etf_netto),
 ]
-st.markdown("**Wichtigste Ergebnisse**")
-st.dataframe(pd.DataFrame([{"Position":name,"Altersvorsorgedepot":euro(a),"Privates ETF-Depot":euro(b)}
-    for name,a,b in vergleich if name in ("Eigene Einzahlungen","Staatliche Zulagen","Wertzuwachs aus Kapitalanlage","Bruttovermögen","Nettovermögen nach Steuern inklusive Wiederanlage")]),
-    hide_index=True,width="stretch",height=225)
-st.markdown("**Vollständige Vergleichstabelle**")
-st.dataframe(pd.DataFrame([{"Position":name,"Altersvorsorgedepot":euro(a),"Privates ETF-Depot":euro(b)}
-                           for name,a,b in vergleich]),hide_index=True,width="stretch",
-             height=36*len(vergleich)+40)
+# Die beiden Tabellen werden nach der Auszahlungsrechnung gefüllt, damit der
+# Schalter zur Günstigerprüfung auch in der oberen Tabelle sichtbar wird.
+platzhalter_vergleich = st.empty()
 if finanzierung == "Externe Liquidität":
     st.caption("Die Position 'Vorabpauschalensteuer aus externer Liquidität bezahlt' zeigt den bereits in der gesamten Steuerbelastung enthaltenen Abfluss außerhalb des ETF-Depots. Sie wird nicht nochmals abgezogen.")
+st.caption("Die Steuerarten-Zeilen sind eine Aufschlüsselung der Modellsteuer, keine zusätzlichen Abzüge. Bei Szenario C sind Vorabpauschale und zugehörige Steuer in der AVD-Spalte enthalten. Die spätere Veräußerung ist eine rechnerische Annahme. ")
 st.caption("ETF-Wertzuwachs = aktuelles Depotvermögen abzüglich der noch enthaltenen Anschaffungskosten; Verkäufe zur Steuerfinanzierung sind gesondert ausgewiesen. "
            "Die ETF-Bemessungsgrundlage berücksichtigt die bis zum Verkaufszeitpunkt bereits angesetzten "
            "Vorabpauschalen und die Teilfreistellung; der Sparer-Pauschbetrag wird erst bei der Steuerberechnung abgezogen. "
@@ -441,7 +531,7 @@ if szenario_key == "D":
     pot1[1] += konten["D_ungefoerdert"]
     pot1[2] += einlagen["D_ungefoerdert"]
 extra = konten[szenario_key] if szenario_key != "D" else 0.0
-extra_basis = einlagen[szenario_key] if szenario_key == "C" else 0.0
+extra_basis = einlagen["C"] + c_vap_alt if szenario_key == "C" else 0.0
 rate0 = annuity(av,n_monate,r_rente)
 rate1 = annuity(pot1[0]+pot1[1],n_monate,r_rente)
 rate_etf = annuity(etf,n_monate,r_rente)
@@ -453,7 +543,10 @@ etf_balance = etf
 brutto_auszahlung = []
 netto_auszahlung = []
 jahrestabelle = []
+gp_ersparnis_etf = 0.0
+gp_ersparnis_zusatz = 0.0
 for year in range(auszahljahre):
+    kapital_zve = zve_rente
     # VAP des Vorjahres gilt Anfang des neuen Jahres als zugeflossen.
     vap_due = realize_pending_vap(etf_lots)
     for lot in etf_lots:
@@ -495,10 +588,10 @@ for year in range(auszahljahre):
         net0=pot_net(pot0,rem,zve_rente)
         net1=pot_net(pot1,rem,zve_rente)
         if szenario_key == "C":
-            net1 += max(0.0,extra-max(0.0,extra-extra_basis)*freistellungsfaktor*.26375)
+            net1 += max(0.0,extra-kapitalsteuer_basis(max(0.0,extra-extra_basis)*freistellungsfaktor,zve_rente))
         else: net1 += extra
         basis_left=sum(l[1]+l[2] for l in etf_lots)
-        tax_left=max(0.0,max(0.0,etf_balance-basis_left)*freistellungsfaktor-verfuegbar)*.26375
+        tax_left=kapitalsteuer_basis(max(0.0,max(0.0,etf_balance-basis_left)*freistellungsfaktor-verfuegbar),zve_rente)
         netto_auszahlung.append({"Alter":rente+m/12,
             "AVD ohne Steuererstattungsanlage":net0,
             "AVD mit Steuererstattungsanlage":net1,
@@ -506,11 +599,15 @@ for year in range(auszahljahre):
     tax0=est(zve_rente+b0)-est(zve_rente)
     tax1=est(zve_rente+b1)-est(zve_rente)
     # Realisierte Gewinne und VAP teilen sich den Jahres-Pauschbetrag.
-    tax_etf=max(0.0,(etf_gain+vap_due)*freistellungsfaktor-verfuegbar)*.26375
-    if szenario_key == "C": tax1 += extra_gain*freistellungsfaktor*.26375
-    if szenario_key == "B":
-        # Konservative Näherung: externe Tagesgeldzinsen steuerpflichtig.
-        tax1 += extra_interest*.26375
+    etf_basis_jahr=max(0.0,(etf_gain+vap_due)*freistellungsfaktor-verfuegbar)
+    tax_etf=kapitalsteuer_basis(etf_basis_jahr,zve_rente)
+    gp_ersparnis_etf += max(0.0,etf_basis_jahr*.26375-tax_etf)
+    if szenario_key in ("B","C"):
+        # Die AVD-Auszahlung ist bereits Teil des tarifpflichtigen Einkommens.
+        zusatz_basis=max(0.0,(extra_gain*freistellungsfaktor if szenario_key=="C" else extra_interest)-verfuegbar)
+        zusatz_tax=kapitalsteuer_basis(zusatz_basis,zve_rente+b1)
+        gp_ersparnis_zusatz += max(0.0,zusatz_basis*.26375-zusatz_tax)
+        tax1 += zusatz_tax
     # VAP des laufenden Jahres nur auf zum Jahresende gehaltene Tranchen.
     # Keine VAP auf bereits während des Jahres vollständig verkaufte Tranchen.
     if vap_an:
@@ -520,6 +617,27 @@ for year in range(auszahljahre):
         "AVD mit Wiederanlage brutto":g1+extra_gross,
         "AVD mit Wiederanlage Steuer":tax1,
         "ETF brutto":ge,"ETF Steuer":tax_etf,"ETF netto":ge-tax_etf})
+
+# Zusätzliche Auszahlungszeilen in der bestehenden oberen Vergleichstabelle.
+# Stichtagsvermögen und kumulierte Nettoauszahlungen werden ausdrücklich getrennt.
+summe_etf_steuer = sum(row["ETF Steuer"] for row in jahrestabelle)
+summe_etf_netto = sum(row["ETF netto"] for row in jahrestabelle)
+summe_avd_steuer = sum(row["AVD mit Wiederanlage Steuer"] for row in jahrestabelle)
+summe_avd_netto = sum(row["AVD mit Wiederanlage brutto"]-row["AVD mit Wiederanlage Steuer"] for row in jahrestabelle)
+vergleich += [
+    ("Steuern auf Auszahlungen bis Rentenende (inkl. Soli)",summe_avd_steuer,summe_etf_steuer),
+    ("Summe Nettoauszahlungen bis Rentenende",summe_avd_netto,summe_etf_netto),
+    ("Davon Steuerersparnis durch Günstigerprüfung",gp_ersparnis_zusatz if szenario_key in ("B","C") else 0.0,gp_ersparnis_etf),
+]
+with platzhalter_vergleich.container():
+    st.markdown("**Wichtigste Ergebnisse**")
+    st.dataframe(pd.DataFrame([{"Position":name,"Altersvorsorgedepot":euro(a),"Privates ETF-Depot":euro(b)}
+        for name,a,b in vergleich if name in ("Eigene Einzahlungen","Staatliche Zulagen","Wertzuwachs aus Kapitalanlage","Bruttovermögen","Nettovermögen nach Steuern inklusive Wiederanlage","Summe Nettoauszahlungen bis Rentenende")]),
+        hide_index=True,width="stretch",height=265)
+    st.markdown("**Vollständige Vergleichstabelle**")
+    st.dataframe(pd.DataFrame([{"Position":name,"Altersvorsorgedepot":euro(a),"Privates ETF-Depot":euro(b)}
+        for name,a,b in vergleich]),hide_index=True,width="stretch",height=36*len(vergleich)+40)
+    st.caption("Die Stichtagswerte am Ende der Ansparphase sind nicht mit den gesamten Nettoauszahlungen gleichzusetzen. Die letzten drei Zeilen berücksichtigen die simulierte Auszahlungsphase, die Rendite im Ruhestand und die Günstigerprüfung.")
 
 st.subheader("Vermögensentwicklung vor Steuern: Anspar- und Auszahlungsphase")
 werte=[{"Alter":float(start),"AVD brutto":0.,"ETF brutto":0.}]
@@ -547,11 +665,16 @@ st.caption("Ab Rentenbeginn: monatlich fortgeschriebener Bestand abzüglich gesc
            "wird in der folgenden Tabelle ausgewiesen; Netto-Restwert ist keine kumulierte Auszahlung.")
 
 st.subheader("Auszahlungsphase: Was wird monatlich ausgezahlt?")
+st.caption("Der Schalter für die Günstigerprüfung wirkt auf die Kapitalerträge während der Auszahlung. Die Vergleichstabelle am Ende der Ansparphase zeigt dagegen eine separate rechnerische Stichtagsbewertung.")
 st.caption("Brutto ist der Betrag vor Steuerabzug, netto der tatsächlich verfügbare Betrag. Die Steuern werden für jedes Rentenjahr berechnet.")
 a,b,c=st.columns(3)
 a.metric("AVD brutto / Monat",euro(rate0))
 b.metric("AVD mit Wiederanlage brutto / Monat",euro(rate1+rate_extra))
 c.metric("ETF brutto / Monat",euro(rate_etf))
+st.metric("Steuerersparnis durch Günstigerprüfung im ETF während der Auszahlungsphase",
+          euro(gp_ersparnis_etf) if guenstiger_an else euro(0))
+if szenario_key in ("B","C"):
+    st.caption(f"Zusätzliche Steuerersparnis in Szenario {szenario_key} während der Auszahlung: {euro(gp_ersparnis_zusatz) if guenstiger_an else euro(0)}.")
 st.markdown("**Durchschnitt pro Monat über die gesamte Auszahlungsphase**")
 if jahrestabelle:
     n = len(jahrestabelle)*12
@@ -601,7 +724,7 @@ st.caption("AVD-Zwei-Topf-Modell: Geförderte Leistungen zu 100 % tariflich steu
            "(Annahme: mindestens 12 Vertragsjahre und Auszahlung nach dem 62. Geburtstag). "
            "Die Auszahlungsphase wird monatlich simuliert, keine lebenslange Leibrente. "
            "Die Nachsteuerwerte am Ansparende bleiben eine separate vereinfachte Bewertung.")
-st.warning("Modellgrenzen: Einkommensteuertarif nach Regierungsentwurf 2027, nicht endgültig verifizierte Rechtslage. Einzelveranlagung, konstantes zVE, vereinfachte Günstigerprüfung und Kindergeldzeiträume. Vorabpauschale mit konstantem angenommenem Basiszins und vereinfachter jahresbezogener Berechnung, jährlicher Sparer-Pauschbetrag, keine Kosten, keine Wiederanlage der zusätzlichen Steuerersparnis, ETF-Teilverkauf zur Steuerfinanzierung in der Ansparphase weiterhin mit proportionaler Kostenbasis (vereinfachte Näherung); FIFO-Tranchen für die Auszahlungsphase, einstellbare Rendite im Ruhestand. Kein Splittingtarif, Soli oder Kirchensteuer auf die tarifliche Einkommensteuer.")
+st.warning("Modellgrenzen: Einkommensteuertarif nach Regierungsentwurf 2027, nicht endgültig verifizierte Rechtslage. Einzelveranlagung, konstantes zVE, vereinfachte Günstigerprüfung und Kindergeldzeiträume. Vorabpauschale mit konstantem angenommenem Basiszins und vereinfachter jahresbezogener Berechnung, jährlicher Sparer-Pauschbetrag, keine Kosten, keine Wiederanlage der zusätzlichen Steuerersparnis, ETF-Teilverkauf zur Steuerfinanzierung in der Ansparphase weiterhin mit proportionaler Kostenbasis (vereinfachte Näherung); FIFO-Tranchen für die Auszahlungsphase, einstellbare Rendite im Ruhestand. Kein Splittingtarif und keine Kirchensteuer. Soli auf tarifliche Einkommensteuer mit Freigrenze und Milderungszone (Einzelveranlagung); Kinderfreibeträge für die Soli-Bemessung nicht gesondert modelliert.")
 
 
 st.subheader("Was passiert mit den Steuererstattungen? Vier Varianten")
@@ -617,8 +740,8 @@ st.caption(f"Szenario D: zusätzliche geförderte Eigenbeiträge {euro(einlagen[
            f"ungeförderte Eigenbeiträge {euro(einlagen['D_ungefoerdert'])}, "
            f"zusätzliche Grundzulagen {euro(d_zulagen)}.")
 st.caption(f"Ausgewähltes Szenario im Nachsteuerdiagramm: {wiederanlage}. Die Tabelle zeigt weiterhin alle vier Varianten.")
-st.warning("Wissenschaftliche Modellgrenzen der Wiederanlage: Für B und C wird der persönliche Sparer-Pauschbetrag nicht nochmals angesetzt; "
-           "C bildet die laufende Vorabpauschale des zweiten ETF nicht separat ab. "
+st.warning("Wissenschaftliche Modellgrenzen der Wiederanlage: B und C verwenden den Pauschbetrag jeweils innerhalb ihrer eigenen AVD-Alternative; "
+           "C berücksichtigt eine vereinfachte Vorabpauschale des zweiten ETF; unterjährige Käufe und Steuerfinanzierungsverkäufe bleiben angenähert. "
            "Bei D wird die Förderlücke anhand der regulären Jahresbeiträge berechnet; Rückerstattungen und zusätzliche Förderwirkungen "
            "werden vereinfacht mit Jahresverzug modelliert. Die Besteuerung ungeförderter AVD-Erträge ist eine konservative "
            "Modellannahme, keine abschließende Anwendung von § 22 Nr. 5 EStG. "
